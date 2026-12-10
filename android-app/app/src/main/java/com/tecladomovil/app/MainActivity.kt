@@ -79,6 +79,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var escrituraInput: EditText
     private lateinit var imagenPantallaPc: ImageView
 
+    // Interruptor "Audio de la PC en el celular". ignorarCambioSwitchAudio
+    // evita que, al apagarlo por codigo (desconexion o error), el listener
+    // del switch mande un "stop_audio" de mas.
+    private lateinit var switchAudio: Switch
+    private var ignorarCambioSwitchAudio = false
+
     // Se pone en true la primera vez que llega un frame de pantalla y se
     // ajusta la altura del ImageView a su proporcion real, para que no
     // queden franjas negras arriba/abajo (letterboxing). Se resetea al
@@ -178,6 +184,134 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Selector de fotos del sistema: no pide permiso de galeria, la app solo
+    // recibe la imagen que el usuario elija.
+    private val lanzadorImagenGaleria = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) enviarImagenAlPortapapeles(uri)
+    }
+
+    // --- Boton de camara: foto temporal que se manda al portapapeles ---
+    // Ruta fija en la cache privada: no aparece en la galeria y sigue siendo
+    // conocida aunque Android recree la Activity mientras la camara esta abierta.
+    private fun archivoFotoTemporal() = java.io.File(java.io.File(cacheDir, "fotos"), "captura.jpg")
+
+    private val lanzadorFoto = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { tomada ->
+        val archivo = archivoFotoTemporal()
+        if (tomada) {
+            enviarImagenAlPortapapeles(Uri.fromFile(archivo), archivo)
+        } else {
+            archivo.delete()
+        }
+    }
+
+    // La app ya declara el permiso CAMERA (para el QR), asi que Android exige
+    // tenerlo concedido antes de abrir la app de camara.
+    private val lanzadorPermisoFoto = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { concedido ->
+        if (concedido) {
+            abrirCamara()
+        } else {
+            Toast.makeText(this, "Sin permiso de camara no se puede tomar la foto", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun tomarFoto() {
+        if (ActivityCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA)
+            == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            abrirCamara()
+        } else {
+            lanzadorPermisoFoto.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun abrirCamara() {
+        try {
+            val archivo = archivoFotoTemporal()
+            archivo.parentFile?.mkdirs()
+            archivo.delete()
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", archivo)
+            lanzadorFoto.launch(uri)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo abrir la camara", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Lado mas largo maximo de la imagen que se manda: asi el PNG no supera
+    // los 16 MB que admite la cola de envio de OkHttp.
+    private val ladoMaximoImagen = 2048
+
+    private fun enviarImagenAlPortapapeles(uri: Uri, archivoTemporal: java.io.File? = null) {
+        Thread {
+            val mensaje = try {
+                val bitmap = cargarImagenReducida(uri)
+                val salida = java.io.ByteArrayOutputStream()
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, salida)
+                bitmap.recycle()
+                val servicioActual = servicio
+                if (servicioActual?.connected == true) {
+                    servicioActual.enviarBytes(salida.toByteArray())
+                    "Imagen enviada al portapapeles de la PC"
+                } else {
+                    "No estas conectado al agente"
+                }
+            } catch (_: Throwable) {
+                "No se pudo enviar la imagen"
+            } finally {
+                archivoTemporal?.delete()
+            }
+            runOnUiThread { Toast.makeText(this, mensaje, Toast.LENGTH_SHORT).show() }
+        }.start()
+    }
+
+    private fun cargarImagenReducida(uri: Uri): android.graphics.Bitmap {
+        // Android 9+: ImageDecoder reduce al decodificar y respeta la rotacion.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val fuente = android.graphics.ImageDecoder.createSource(contentResolver, uri)
+            return android.graphics.ImageDecoder.decodeBitmap(fuente) { decoder, info, _ ->
+                decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                val lado = maxOf(info.size.width, info.size.height)
+                if (lado > ladoMaximoImagen) {
+                    val escala = ladoMaximoImagen.toFloat() / lado
+                    decoder.setTargetSize(
+                        maxOf(1, (info.size.width * escala).toInt()),
+                        maxOf(1, (info.size.height * escala).toInt())
+                    )
+                }
+            }
+        }
+
+        // Android 7 y 8: se decodifica con submuestreo y se rota segun EXIF.
+        val medidas = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, medidas) }
+        val opciones = BitmapFactory.Options().apply { inSampleSize = 1 }
+        while (maxOf(medidas.outWidth, medidas.outHeight) / opciones.inSampleSize > ladoMaximoImagen) {
+            opciones.inSampleSize *= 2
+        }
+        val bitmap = contentResolver.openInputStream(uri)!!.use {
+            BitmapFactory.decodeStream(it, null, opciones)!!
+        }
+        val orientacion = contentResolver.openInputStream(uri)!!.use {
+            android.media.ExifInterface(it).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+        }
+        val grados = when (orientacion) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> return bitmap
+        }
+        val matriz = android.graphics.Matrix().apply { postRotate(grados) }
+        return android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matriz, true)
+    }
+
     // Lanza la pantalla de Ajustes donde el usuario concede "Mostrar sobre
     // otras apps" (SYSTEM_ALERT_WINDOW), necesario para el boton flotante de
     // captura. No hay forma de pedir este permiso con un dialogo directo
@@ -244,6 +378,15 @@ class MainActivity : AppCompatActivity() {
         override fun onDesconectado(motivo: String) {
             runOnUiThread {
                 mostrarPantallaConexion("Desconectado: $motivo")
+            }
+        }
+
+        override fun onAudioError() {
+            runOnUiThread {
+                ignorarCambioSwitchAudio = true
+                switchAudio.isChecked = false
+                ignorarCambioSwitchAudio = false
+                Toast.makeText(this@MainActivity, "La PC no pudo mandar el audio", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -575,6 +718,12 @@ class MainActivity : AppCompatActivity() {
         panelPrincipal.visibility = View.GONE
         panelConexion.visibility = View.VISIBLE
         statusText.text = motivo
+        // Al desconectar, el agente ya corto el audio y devolvio el sonido a
+        // la PC: el interruptor vuelve a apagado (sin mandar nada).
+        ignorarCambioSwitchAudio = true
+        switchAudio.isChecked = false
+        ignorarCambioSwitchAudio = false
+        servicio?.detenerAudio()
         statusText.setTextColor(Color.parseColor(Colores.ERROR))
         // Se resetea para que la proxima vez que se conecte (quiza a otra
         // PC, con otra resolucion de pantalla) se vuelva a calcular bien.
@@ -629,6 +778,27 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), 0, dp(16), 0)
         }
+
+        // --- Audio de la PC en el celular ---
+        // Al activarlo, el agente captura el audio de la PC, lo manda por el
+        // WebSocket y silencia los parlantes de la PC. Sigue sonando aunque
+        // la app pase a segundo plano (lo mantiene el servicio).
+        switchAudio = Switch(this).apply {
+            text = "Audio de la PC en el celular"
+            setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
+            setPadding(0, dp(8), 0, 0)
+            setOnCheckedChangeListener { _, activado ->
+                if (ignorarCambioSwitchAudio) return@setOnCheckedChangeListener
+                avisarSiDesconectado()
+                if (activado) {
+                    enviarJson(JSONObject().apply { put("type", "start_audio") })
+                } else {
+                    enviarJson(JSONObject().apply { put("type", "stop_audio") })
+                    servicio?.detenerAudio()
+                }
+            }
+        }
+        contenidoConPadding.addView(switchAudio)
 
         // --- Barra de pestanias (Teclado / Touchpad / Teclas PC) ---
         val tabBar = LinearLayout(this).apply {
@@ -1789,6 +1959,19 @@ class MainActivity : AppCompatActivity() {
                         enviarTecla("delete", true)
                         enviarTecla("delete", false)
                     }))
+
+                    // F4,C2: elegir una imagen de la galeria y mandarla al
+                    // portapapeles de la PC.
+                    fila == 3 && columna == 1 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_imagen_galeria, añadirAlGrid = false, accion = {
+                        lanzadorImagenGaleria.launch(
+                            androidx.activity.result.PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly
+                            )
+                        )
+                    }))
+
+                    // F4,C3: tomar una foto y mandarla al portapapeles.
+                    fila == 3 && columna == 2 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_camara, añadirAlGrid = false, accion = { tomarFoto() }))
 
                     // Resto de celdas de F1-F4 sin uso especifico todavia
                     // (por ahora solo la fila F4 completa): quedan vacias en

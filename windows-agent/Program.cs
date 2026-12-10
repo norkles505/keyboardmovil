@@ -1,4 +1,4 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Drawing.Imaging;
 using System.Management;
 using System.Net;
@@ -11,17 +11,25 @@ using QRCoder;
 
 namespace windows_agent;
 
-internal class Program
+internal partial class Program
 {
     private static string _pin = "";
+
+    // Guion: GuionCraft (en esta misma PC) manda el guion con el mensaje "guion_set" y el agente
+    // lo reenvia a los celulares que pidieron recibirlo con "guion_subscribe" (prompter-rec).
+    // Se guarda el ultimo guion para dárselo a un celular que se conecte despues.
+    private static string? _guionActual;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<WebSocket, byte> _suscriptoresGuion = new();
+
+    // Nombre de la regla de firewall que se crea para dejar pasar el puerto.
+    private const string NombreReglaFirewall = "Teclado Movil";
 
     // Referencia a la ventana del QR para poder cerrarla automaticamente
     // apenas un cliente se autentica (ver CerrarVentanaQrSiEstaAbierta).
     // La asigna el hilo STA que crea la ventana (MostrarQrConexion) y la
     // usa el hilo que atiende al cliente WebSocket (HandleClientAsync).
-    private static Form? _formQr;
 
-    private static async Task Main()
+    private static async Task IniciarAgenteAsync()
     {
         _pin = new Random().Next(0, 10000).ToString("D4");
         var ipLocal = GetLocalIPv4();
@@ -33,6 +41,18 @@ internal class Program
         Console.WriteLine($"Puerto:   {puerto}");
         Console.WriteLine($"PIN:      {_pin}");
         Console.WriteLine();
+
+        // El servidor se arranca ANTES de mostrar el QR. Antes se mostraba
+        // el QR primero y, si el servidor fallaba al iniciar, el programa
+        // terminaba y la ventana del QR (que vive en un hilo de fondo) se
+        // cerraba al instante, sin que el usuario llegara a verla. Ademas,
+        // no tiene sentido mostrar un QR que no sirve para nada.
+        //
+        // IniciarServidor se encarga de pedir permisos de administrador
+        // (una sola vez, con el aviso normal de Windows) si hace falta
+        // reservar el puerto o abrirlo en el firewall.
+        var listener = IniciarServidor(puerto);
+        if (listener is null) { _ventana?.Estado("No se pudo iniciar. Mira el registro.", false); return; }
 
         // En vez de tipear IP+puerto+PIN a mano en el celular, se puede
         // escanear este QR desde el boton "Escanear QR" de la pantalla de
@@ -50,33 +70,12 @@ internal class Program
         }
         else
         {
-            Console.WriteLine("Se abrio una ventana con el QR: escanealo desde la app (boton 'Escanear QR').");
-            Console.WriteLine("(La ventana se cierra sola apenas el celular se conecta; tambien la podes cerrar vos a mano.)");
             Console.WriteLine();
-            var hiloVentanaQr = new Thread(() => MostrarQrConexion(ipLocal, puerto, _pin));
-            hiloVentanaQr.SetApartmentState(ApartmentState.STA);
-            hiloVentanaQr.IsBackground = true;
-            hiloVentanaQr.Start();
+            _ventana?.MostrarDatos(ipLocal, puerto, _pin);
         }
 
-        Console.WriteLine("Esperando conexion del celular...");
-        Console.WriteLine("(Ctrl+C para salir)");
+        _ventana?.Estado("Esperando conexion", false);
         Console.WriteLine();
-
-        var listener = new HttpListener();
-        listener.Prefixes.Add("http://+:8765/");
-
-        try
-        {
-            listener.Start();
-        }
-        catch (HttpListenerException ex)
-        {
-            Console.WriteLine($"Error al iniciar el servidor: {ex.Message}");
-            Console.WriteLine("Puede que necesites ejecutar esto como Administrador,");
-            Console.WriteLine("o reservar el puerto con netsh (avisame y te paso el comando).");
-            return;
-        }
 
         while (true)
         {
@@ -93,94 +92,176 @@ internal class Program
         }
     }
 
-    /// <summary>
-    /// Genera un QR con el formato "tecladomovil://IP:PUERTO/PIN" y lo
-    /// muestra en una VENTANA como imagen real (bitmap en blanco y negro
-    /// solido), para que la camara del celular lo pueda leer bien. Corre en
-    /// su propio hilo STA (requisito de WinForms) y bloquea ese hilo con
-    /// Application.Run hasta que el usuario cierre la ventana (o hasta que
-    /// se cierre sola al autenticarse un cliente); el agente en si sigue
-    /// corriendo normalmente en el hilo principal mientras tanto.
-    /// </summary>
-    private static void MostrarQrConexion(string ip, string puerto, string pin)
+    private static HttpListener NuevoListener(string puerto)
     {
-        var contenido = $"tecladomovil://{ip}:{puerto}/{pin}";
-        using var generador = new QRCodeGenerator();
-        using var datosQr = generador.CreateQrCode(contenido, QRCodeGenerator.ECCLevel.M);
-        using var qrGrafico = new QRCode(datosQr);
-        // pixelsPerModule alto (16) para que el QR se vea grande y nitido:
-        // cuanto mas grande cada "cuadrito" del QR, mas facil de enfocar y
-        // decodificar para la camara del celular.
-        using var bitmap = qrGrafico.GetGraphic(16, Color.Black, Color.White, true);
-
-        using var form = new Form
-        {
-            Text = "Teclado Movil - Escanea este QR",
-            StartPosition = FormStartPosition.CenterScreen,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
-            MinimizeBox = false,
-            ClientSize = new Size(bitmap.Width + 40, bitmap.Height + 80),
-            BackColor = Color.White
-        };
-
-        var pictureBox = new PictureBox
-        {
-            Image = bitmap,
-            SizeMode = PictureBoxSizeMode.CenterImage,
-            Dock = DockStyle.Top,
-            Height = bitmap.Height + 20
-        };
-        form.Controls.Add(pictureBox);
-
-        var etiqueta = new Label
-        {
-            Text = $"IP: {ip}   Puerto: {puerto}   PIN: {pin}",
-            Dock = DockStyle.Bottom,
-            TextAlign = ContentAlignment.MiddleCenter,
-            Height = 40
-        };
-        form.Controls.Add(etiqueta);
-
-        // Al cerrarse (sola o a mano), se limpia la referencia para que
-        // CerrarVentanaQrSiEstaAbierta() no intente usar una ventana ya
-        // destruida si se llama de nuevo mas tarde.
-        form.FormClosed += (_, _) => _formQr = null;
-
-        _formQr = form;
-        Application.Run(form);
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://+:{puerto}/");
+        return listener;
     }
 
     /// <summary>
-    /// Cierra la ventana del QR si todavia esta abierta. Se llama apenas un
-    /// cliente termina de autenticarse (ver HandleClientAsync), que es la
-    /// señal de que ya escaneo el QR y conecto con exito: a partir de ahi la
-    /// ventana ya cumplio su proposito y solo estorba en pantalla.
-    ///
-    /// La ventana vive en su propio hilo STA (ver MostrarQrConexion), asi
-    /// que no se puede tocar directo desde este hilo: hay que usar
-    /// Invoke/BeginInvoke para que el cierre se ejecute en el hilo dueño de
-    /// la ventana, como exige WinForms.
+    /// Arranca el servidor HTTP/WebSocket. Escuchar en "http://+:PUERTO/"
+    /// (aceptar conexiones desde otros dispositivos de la red, o sea el
+    /// celular) requiere dos cosas en Windows que un usuario normal no tiene
+    /// de entrada:
+    ///   1) una "reserva de URL" (urlacl) a nombre del usuario, y
+    ///   2) una regla de firewall de entrada para el puerto.
+    /// Ambas se configuran con netsh y necesitan permisos de administrador.
+    /// Para que el usuario no tenga que hacer nada a mano, si falta alguna
+    /// se relanza SOLO ese comando con elevacion (aparece el aviso normal de
+    /// Windows "¿Permitir que esta app haga cambios?"). Se hace una unica
+    /// vez por PC: en las siguientes ejecuciones ya esta todo configurado y
+    /// no se pide nada.
+    /// Devuelve null si no se pudo iniciar (ya se explico el motivo en consola).
     /// </summary>
-    private static void CerrarVentanaQrSiEstaAbierta()
+    private static HttpListener? IniciarServidor(string puerto)
     {
-        var form = _formQr;
-        if (form is null || form.IsDisposed) return;
+        var listener = NuevoListener(puerto);
+        var faltaReserva = false;
 
         try
         {
-            if (form.InvokeRequired)
-                form.BeginInvoke(new Action(form.Close));
-            else
-                form.Close();
+            listener.Start();
         }
-        catch (ObjectDisposedException)
+        catch (HttpListenerException ex) when (ex.ErrorCode == 5) // acceso denegado
         {
-            // La ventana se cerro (por el usuario) justo en el medio: no pasa nada.
+            faltaReserva = true;
+            listener.Close();
         }
-        catch (InvalidOperationException)
+        catch (HttpListenerException ex)
         {
-            // El handle de la ventana ya no es valido (se estaba cerrando): no pasa nada.
+            MostrarErrorServidor(ex, puerto);
+            return null;
+        }
+
+        // La regla de firewall se puede consultar sin ser administrador.
+        var faltaFirewall = !ReglaFirewallExiste();
+
+        if (faltaReserva || faltaFirewall)
+        {
+            Console.WriteLine("Primera vez en esta PC: hay que habilitar el puerto en Windows.");
+            Console.WriteLine("Te va a aparecer un aviso pidiendo permiso de administrador (solo esta vez).");
+            Console.WriteLine("Acepta para continuar...");
+            Console.WriteLine();
+            ConfigurarComoAdministrador(puerto, faltaReserva, faltaFirewall);
+        }
+
+        // Si la reserva recien se creo, hay que reintentar con un listener
+        // nuevo (el anterior ya fallo y no se puede reutilizar).
+        if (faltaReserva)
+        {
+            listener = NuevoListener(puerto);
+            try
+            {
+                listener.Start();
+            }
+            catch (HttpListenerException ex)
+            {
+                MostrarErrorServidor(ex, puerto);
+                return null;
+            }
+        }
+
+        return listener;
+    }
+
+    private static void MostrarErrorServidor(HttpListenerException ex, string puerto)
+    {
+        Console.WriteLine($"Error al iniciar el servidor: {ex.Message}");
+
+        // 183 / 32: el puerto ya lo esta usando otro proceso.
+        if (ex.ErrorCode is 183 or 32)
+        {
+            Console.WriteLine($"El puerto {puerto} ya esta en uso: seguramente ya hay otra copia del agente abierta.");
+            Console.WriteLine("Cerra la otra ventana del agente y volve a ejecutar esto.");
+        }
+        else if (ex.ErrorCode == 5)
+        {
+            Console.WriteLine("No se concedieron los permisos de administrador necesarios.");
+            Console.WriteLine("Volve a ejecutar el programa y acepta el aviso de Windows cuando aparezca.");
+        }
+    }
+
+    /// <summary>
+    /// Ejecuta netsh SIN elevacion (sirve para consultas) y devuelve true si
+    /// termino con codigo 0.
+    /// </summary>
+    private static bool EjecutarNetsh(string argumentos)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("netsh", argumentos)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true
+            };
+            using var proceso = System.Diagnostics.Process.Start(psi);
+            if (proceso is null) return false;
+            proceso.StandardOutput.ReadToEnd();
+            proceso.WaitForExit();
+            return proceso.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ReglaFirewallExiste()
+        => EjecutarNetsh($"advfirewall firewall show rule name=\"{NombreReglaFirewall}\"");
+
+    /// <summary>
+    /// Lanza los comandos netsh necesarios en un cmd con elevacion ("runas"),
+    /// lo que hace que Windows muestre su aviso de control de cuentas (UAC).
+    /// Se espera a que termine. Si el usuario cancela el aviso, no pasa
+    /// nada grave: el que llama reintenta y muestra un mensaje claro.
+    ///
+    /// La reserva de URL se hace a nombre del usuario que esta ejecutando el
+    /// agente (no del administrador que acepta el aviso, que puede ser otro),
+    /// asi no hace falta elevar de nuevo en las proximas ejecuciones. Se
+    /// pasa el nombre real (DOMINIO\usuario) en vez de "Everyone", porque
+    /// ese grupo se llama distinto segun el idioma de Windows ("Todos").
+    /// </summary>
+    private static void ConfigurarComoAdministrador(string puerto, bool reservarPuerto, bool abrirFirewall)
+    {
+        var comandos = new List<string>();
+
+        if (reservarPuerto)
+        {
+            var usuario = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+            // Se borra primero por si quedo una reserva vieja/distinta
+            // (si no existe, el delete falla y no pasa nada).
+            comandos.Add($"netsh http delete urlacl url=http://+:{puerto}/");
+            comandos.Add($"netsh http add urlacl url=http://+:{puerto}/ user=\"{usuario}\"");
+        }
+
+        if (abrirFirewall)
+        {
+            comandos.Add($"netsh advfirewall firewall delete rule name=\"{NombreReglaFirewall}\"");
+            comandos.Add($"netsh advfirewall firewall add rule name=\"{NombreReglaFirewall}\" dir=in action=allow protocol=TCP localport={puerto}");
+        }
+
+        if (comandos.Count == 0) return;
+
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = "/c " + string.Join(" & ", comandos),
+            Verb = "runas",
+            UseShellExecute = true,
+            WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+        };
+
+        try
+        {
+            using var proceso = System.Diagnostics.Process.Start(psi);
+            proceso?.WaitForExit();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // El usuario cancelo el aviso de permisos de Windows.
+            Console.WriteLine("Se cancelo el aviso de permisos.");
         }
     }
 
@@ -200,12 +281,16 @@ internal class Program
         }
 
         Console.WriteLine($"[+] Cliente conectado: {context.Request.RemoteEndPoint}");
-        bool authenticated = false;
+        bool authenticated = false; var esCelular = false;
         var buffer = new byte[8192];
 
         // Controla el hilo que manda capturas de pantalla mientras el celular
         // este parado en la pestaña "Pantalla PC".
         CancellationTokenSource? screenCts = null;
+
+        // Transmision del audio de la PC hacia el celular (mientras el
+        // celular tenga activado "Audio de la PC en el celular").
+        AudioStreamer? audio = null;
 
         try
         {
@@ -264,7 +349,9 @@ internal class Program
                         Console.WriteLine("[+] Cliente autenticado.");
                         // El celular ya escaneo el QR y conecto con exito:
                         // la ventana del QR ya cumplio su proposito.
-                        CerrarVentanaQrSiEstaAbierta();
+                        // GuionCraft tambien se autentica, pero no escanea el QR: si cerrara la
+                        // ventana, el celular se quedaria sin poder escanearlo.
+                        if (msg.client != "guioncraft") { esCelular = true; CambiarCelulares(1); }
                         await SendAsync(socket, "{\"type\":\"auth_ok\"}");
                     }
                     else
@@ -315,6 +402,45 @@ internal class Program
                         Console.WriteLine("[-] Se corto la transmision de pantalla.");
                         break;
 
+                    case "guion_set" when msg.guion is not null:
+                        await PublicarGuionAsync(msg.guion);
+                        // Le avisa a GuionCraft a cuantos celulares llego.
+                        await SendAsync(socket, JsonSerializer.Serialize(new { type = "guion_ok", celulares = _suscriptoresGuion.Count }));
+                        break;
+
+                    case "guion_subscribe":
+                        _suscriptoresGuion[socket] = 0;
+                        Console.WriteLine("[+] Un celular quiere recibir el guion.");
+                        if (_guionActual is not null) await EnviarGuionAsync(socket, _guionActual);
+                        break;
+
+                    case "start_audio":
+                        audio?.Dispose();
+                        audio = new AudioStreamer(socket);
+                        try
+                        {
+                            await audio.IniciarAsync();
+                            Console.WriteLine("[+] Mandando el audio de la PC al celular (la PC queda en silencio).");
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[!] No se pudo iniciar el audio: {ex.Message}");
+                            audio.Dispose();
+                            audio = null;
+                            await SendAsync(socket, "{\"type\":\"audio_error\"}");
+                        }
+                        break;
+
+                    case "clipboard_text" when msg.text is not null:
+                        CopiarTextoAlPortapapeles(msg.text);
+                        break;
+
+                    case "stop_audio":
+                        audio?.Dispose();
+                        audio = null;
+                        Console.WriteLine("[-] Se corto el audio al celular.");
+                        break;
+
                     case "brightness_down":
                         BrightnessController.Bajar();
                         break;
@@ -332,7 +458,10 @@ internal class Program
         finally
         {
             screenCts?.Cancel();
-            Console.WriteLine("[-] Cliente desconectado.");
+            _suscriptoresGuion.TryRemove(socket, out _);
+            audio?.Dispose(); // devuelve el sonido a los parlantes de la PC
+            _candadosEnvio.TryRemove(socket, out _);
+            if (esCelular) CambiarCelulares(-1); Console.WriteLine("[-] Cliente desconectado.");
             socket.Dispose();
         }
     }
@@ -374,7 +503,7 @@ internal class Program
                 // libre para cuando si hay movimiento.
                 if (!EsFrameIgual(frameAnterior, jpegBytes))
                 {
-                    await socket.SendAsync(
+                    await EnviarAsync(socket,
                         new ArraySegment<byte>(jpegBytes),
                         WebSocketMessageType.Binary,
                         true,
@@ -396,7 +525,11 @@ internal class Program
                 // frame tardo mas que el objetivo (ej. pantalla compleja),
                 // se espera el minimo (8ms) en vez de negativo.
                 var transcurrido = (int)cronometro.ElapsedMilliseconds;
-                var espera = Math.Max(8, targetIntervalMs - transcurrido);
+                // Con audio activo la pantalla baja a ~5 fps (200 ms por vuelta):
+                // los frames grandes compiten con el audio por la red y eso es
+                // lo que mas lo entrecorta.
+                var objetivoMs = AudioStreamer.HayAudioActivo ? 200 : targetIntervalMs;
+                var espera = Math.Max(8, objetivoMs - transcurrido);
                 await Task.Delay(espera, token);
             }
             catch (TaskCanceledException)
@@ -472,10 +605,81 @@ internal class Program
         hilo.Join();
     }
 
+    /// <summary>
+    /// Guarda el guion que mando GuionCraft y se lo reenvia a todos los celulares suscritos.
+    /// El guion viaja como texto JSON dentro del mensaje; el agente no lo interpreta.
+    /// </summary>
+    private static void CopiarTextoAlPortapapeles(string texto)
+    {
+        // Igual que con las imagenes: el portapapeles exige un hilo STA.
+        var hilo = new Thread(() =>
+        {
+            try
+            {
+                Clipboard.SetText(texto);
+                Console.WriteLine("[+] Texto del celular copiado al portapapeles.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[!] No se pudo copiar el texto al portapapeles: {ex.Message}");
+            }
+        });
+        hilo.SetApartmentState(ApartmentState.STA);
+        hilo.Start();
+        hilo.Join();
+    }
+
+    private static async Task PublicarGuionAsync(string guion)
+    {
+        _guionActual = guion;
+        Console.WriteLine($"[+] Guion recibido de GuionCraft ({guion.Length} caracteres), celulares: {_suscriptoresGuion.Count}.");
+        foreach (var suscriptor in _suscriptoresGuion.Keys)
+            await EnviarGuionAsync(suscriptor, guion);
+    }
+
+    private static async Task EnviarGuionAsync(WebSocket socket, string guion)
+    {
+        if (socket.State != WebSocketState.Open)
+        {
+            _suscriptoresGuion.TryRemove(socket, out _);
+            return;
+        }
+
+        try
+        {
+            await SendAsync(socket, JsonSerializer.Serialize(new { type = "guion", guion }));
+        }
+        catch
+        {
+            // El celular se desconecto justo ahora: se lo saca de la lista.
+            _suscriptoresGuion.TryRemove(socket, out _);
+        }
+    }
+
+    // Un WebSocket NO admite dos envios a la vez. Ahora hay varios hilos que
+    // mandan por el mismo socket (frames de pantalla, audio y respuestas de
+    // control), asi que todos pasan por EnviarAsync, que los pone en fila con
+    // un candado por socket.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<WebSocket, SemaphoreSlim> _candadosEnvio = new();
+
+    internal static async Task EnviarAsync(WebSocket socket, ArraySegment<byte> datos, WebSocketMessageType tipo, bool finDeMensaje = true, CancellationToken token = default)
+    {
+        var candado = _candadosEnvio.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
+        await candado.WaitAsync(token);
+        try
+        {
+            await socket.SendAsync(datos, tipo, finDeMensaje, token);
+        }
+        finally
+        {
+            candado.Release();
+        }
+    }
+
     private static async Task SendAsync(WebSocket socket, string json)
     {
         var bytes = Encoding.UTF8.GetBytes(json);
-        await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+        await EnviarAsync(socket, new ArraySegment<byte>(bytes), WebSocketMessageType.Text);
     }
 
     private static string GetLocalIPv4()
@@ -539,6 +743,12 @@ internal class Msg
     public string? button { get; set; }
     public int? amount { get; set; }
     public string? combo { get; set; }
+    // Quien se conecta ("guioncraft" no cierra la ventana del QR).
+    public string? client { get; set; }
+    // Guion completo como texto JSON (mensaje "guion_set").
+    public string? guion { get; set; }
+    // Texto o enlace compartido desde el celular (mensaje "clipboard_text").
+    public string? text { get; set; }
 }
 
 /// <summary>

@@ -358,6 +358,13 @@ async def manejar_cliente(ws, path=None):
                         tarea_pantalla = None
                     print("[-] Se corto la transmision de pantalla.")
 
+                elif tipo == "clipboard_text" and msg.get("text"):
+                    if await ejecutar("xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-i",
+                                      entrada=str(msg["text"]).encode("utf-8")) == 0:
+                        print("[+] Texto del celular copiado al portapapeles.")
+                    else:
+                        print("[!] No se pudo copiar el texto (revisa que xclip este instalado).")
+
                 elif tipo == "brightness_up":
                     await ENTRADA.brillo(True)
 

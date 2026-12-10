@@ -13,6 +13,9 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -55,6 +58,20 @@ class ConexionService : Service() {
     companion object {
         private const val CHANNEL_ID = "teclado_movil_conexion"
         private const val NOTIF_ID = 1
+
+        // El servicio en marcha, para que CompartirActivity pueda enviar.
+        var activo: ConexionService? = null
+            private set
+
+        // Audio de la PC: cuanto audio se junta ANTES de empezar a sonar. Mas
+        // colchon = menos cortes cuando el WiFi se atrasa un instante, pero
+        // mas retraso. Si quieres menos retraso a costa de mas riesgo de
+        // cortes, baja este valor (ej. 80); si aun se corta, subelo (ej. 250).
+        private const val AUDIO_PREBUFFER_MS = 150
+
+        // Si por la red se junta mas audio que esto, se tiran los paquetes
+        // mas viejos para volver a estar "en vivo" (evita retraso creciente).
+        private const val AUDIO_ATRASO_MAX_MS = 600
     }
 
     interface ConexionListener {
@@ -65,6 +82,8 @@ class ConexionService : Service() {
         // Los frames de pantalla llegan como mensajes BINARIOS (no texto/JSON
         // con base64 como antes), asi pesan menos y se procesan mas rapido.
         fun onFrameDePantalla(jpegBytes: ByteArray) {}
+        // El agente no pudo capturar el audio de la PC.
+        fun onAudioError() {}
     }
 
     inner class LocalBinder : Binder() {
@@ -113,9 +132,14 @@ class ConexionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    override fun onDestroy() {
+        activo = null
+        super.onDestroy()
+    }
+
     override fun onCreate() {
         super.onCreate()
-        crearCanalNotificacion()
+        crearCanalNotificacion(); activo = this
         // Arranca SOLO con tipo dataSync. El tipo mediaProjection (tambien
         // declarado en el manifest) no se pide aca: Android 14+ exige que el
         // permiso de captura de pantalla ya este otorgado ANTES de que el
@@ -138,6 +162,7 @@ class ConexionService : Service() {
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         socket?.close(1000, "app cerrada")
+        detenerAudio()
         connected = false
         liberarWifiLock()
         ocultarBotonFlotanteCaptura()
@@ -167,6 +192,11 @@ class ConexionService : Service() {
                         adquirirWifiLock()
                         listener?.onAutenticado()
                     }
+                    "audio_format" -> prepararAudio(
+                        msg.optInt("sampleRate", 48000),
+                        msg.optInt("channels", 2)
+                    )
+                    "audio_error" -> listener?.onAudioError()
                     "auth_fail" -> {
                         connected = false
                         actualizarNotificacion("PIN incorrecto")
@@ -179,13 +209,21 @@ class ConexionService : Service() {
                 // Los frames de la pantalla de la PC viajan en binario
                 // (JPEG crudo), separados de los mensajes de control (que
                 // siguen siendo JSON de texto).
-                listener?.onFrameDePantalla(bytes.toByteArray())
+                val datos = bytes.toByteArray()
+                // Los paquetes de AUDIO de la PC empiezan con 0x01; un JPEG
+                // siempre empieza con 0xFF, asi que nunca se confunden.
+                if (datos.isNotEmpty() && datos[0] == 0x01.toByte()) {
+                    sesionAudio?.encolar(datos)
+                } else {
+                    listener?.onFrameDePantalla(datos)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 connected = false
                 actualizarNotificacion("Error de conexion")
                 liberarWifiLock()
+                detenerAudio()
                 listener?.onDesconectado(t.message ?: "Error de conexion")
             }
 
@@ -193,6 +231,7 @@ class ConexionService : Service() {
                 connected = false
                 actualizarNotificacion("Desconectado")
                 liberarWifiLock()
+                detenerAudio()
                 listener?.onDesconectado("Desconectado")
             }
         })
@@ -215,6 +254,7 @@ class ConexionService : Service() {
 
     fun desconectarManualmente() {
         socket?.close(1000, "desconexion manual")
+        detenerAudio()
         connected = false
         actualizarNotificacion("Sin conectar")
         liberarWifiLock()
@@ -494,6 +534,130 @@ class ConexionService : Service() {
         )
     }
 
+    // ==================== AUDIO DE LA PC EN EL CELULAR ====================
+
+    /**
+     * Una sesion de reproduccion: el AudioTrack y la cola donde se van
+     * dejando los paquetes PCM que llegan por el WebSocket. Los paquetes NO
+     * se escriben en el AudioTrack desde el hilo de red de OkHttp (write()
+     * bloquea cuando el buffer se llena y trabaria la lectura de mensajes,
+     * incluidos los pings): los toma un hilo propio.
+     */
+    private class SesionAudio(val track: AudioTrack, val bytesPorMs: Int) {
+        val cola = java.util.concurrent.LinkedBlockingQueue<ByteArray>()
+        @Volatile var activa = true
+
+        // Bytes de PCM (sin contar el marcador) que hay esperando en la cola.
+        val bytesEnCola = java.util.concurrent.atomic.AtomicInteger(0)
+
+        fun encolar(paquete: ByteArray) {
+            bytesEnCola.addAndGet(paquete.size - 1)
+            cola.offer(paquete)
+        }
+
+        fun tomar(esperaMs: Long): ByteArray? {
+            val paquete = cola.poll(esperaMs, TimeUnit.MILLISECONDS) ?: return null
+            bytesEnCola.addAndGet(-(paquete.size - 1))
+            return paquete
+        }
+
+        /** Tira los paquetes mas viejos hasta que quede como maximo "maxBytes" en cola. */
+        fun descartarViejos(maxBytes: Int) {
+            while (bytesEnCola.get() > maxBytes) {
+                val paquete = cola.poll() ?: break
+                bytesEnCola.addAndGet(-(paquete.size - 1))
+            }
+        }
+    }
+
+    private var sesionAudio: SesionAudio? = null
+
+    /**
+     * Se llama cuando el agente avisa el formato del audio ("audio_format"),
+     * justo antes del primer paquete. Crea el reproductor y su hilo.
+     */
+    private fun prepararAudio(sampleRate: Int, canales: Int) {
+        detenerAudio()
+
+        val mascara = if (canales == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val minimo = AudioTrack.getMinBufferSize(sampleRate, mascara, AudioFormat.ENCODING_PCM_16BIT)
+        // Bytes de audio por milisegundo (PCM 16 bits = 2 bytes por muestra).
+        val bytesPorMs = sampleRate * canales * 2 / 1000
+        if (minimo <= 0) return
+
+        val track = try {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(mascara)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minimo, bytesPorMs * 300)) // ~300 ms de colchon
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // Modo normal (no "baja latencia"): esa opcion usa buffers chicos
+                // que se vacian ante cualquier atraso del WiFi y cortan el audio.
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+            }
+            builder.build()
+        } catch (_: Exception) {
+            listener?.onAudioError()
+            return
+        }
+
+        val sesion = SesionAudio(track, bytesPorMs)
+        sesionAudio = sesion
+
+        Thread {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+
+                // Colchon inicial: se espera a juntar un poco de audio antes
+                // de empezar a sonar, para aguantar los atrasos del WiFi sin
+                // cortes. Si no llega suficiente en 1,5 s, arranca igual.
+                val inicio = System.currentTimeMillis()
+                while (sesion.activa &&
+                    sesion.bytesEnCola.get() < AUDIO_PREBUFFER_MS * bytesPorMs &&
+                    System.currentTimeMillis() - inicio < 1500
+                ) {
+                    Thread.sleep(10)
+                }
+                track.play()
+                while (sesion.activa) {
+                    // Si la red se atraso y se juntaron muchos paquetes, se
+                    // tiran los mas viejos para que el audio no vaya cada vez
+                    // mas retrasado respecto a lo que pasa en la PC.
+                    sesion.descartarViejos(AUDIO_ATRASO_MAX_MS * bytesPorMs)
+                    val paquete = sesion.tomar(200) ?: continue
+                    // El byte 0 es el marcador 0x01; el PCM empieza en el 1.
+                    track.write(paquete, 1, paquete.size - 1)
+                }
+            } catch (_: Exception) {
+                // El reproductor se corto: no hay mucho mas que hacer.
+            } finally {
+                try { track.stop() } catch (_: Exception) {}
+                track.release()
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** Corta la reproduccion (el hilo libera el AudioTrack al salir). */
+    fun detenerAudio() {
+        sesionAudio?.activa = false
+        sesionAudio = null
+    }
+
     private fun crearCanalNotificacion() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val canal = NotificationChannel(
@@ -532,7 +696,15 @@ class ConexionService : Service() {
     private fun adquirirWifiLock() {
         if (wifiLock != null) return
         val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "TecladoMovil:wifiLock").apply {
+        // Desde Android 14 (API 34) WIFI_MODE_FULL_HIGH_PERF no hace NADA
+        // (esta deprecado y es inerte). El modo que si funciona es
+        // FULL_LOW_LATENCY (API 29+), que pide al WiFi minimo retraso: lo
+        // que mas importa para que el audio no se entrecorte.
+        val modoWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else
+            @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wifiManager.createWifiLock(modoWifi, "TecladoMovil:wifiLock").apply {
             setReferenceCounted(false)
             acquire()
         }

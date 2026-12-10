@@ -1,8 +1,8 @@
-﻿
+
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
+    <OutputType>WinExe</OutputType><ApplicationIcon>icon.ico</ApplicationIcon>
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>windows_agent</RootNamespace>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -19,6 +19,10 @@
     <!-- Necesario para generar el QR de conexion (IP+puerto+PIN) que se
          muestra en la consola al arrancar el agente. -->
     <PackageReference Include="QRCoder" Version="1.4.3" />
+    <!-- Necesario para AudioStreamer: captura el audio que suena en la PC
+         (WASAPI loopback) y controla el mute de los parlantes, para mandar
+         el sonido al celular. -->
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
   </ItemGroup>
 
 </Project>

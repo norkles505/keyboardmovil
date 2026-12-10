@@ -1,7 +1,10 @@
 @echo off
 setlocal EnableDelayedExpansion
 
-set JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-17.0.19.10-hotspot
+rem Usa el JDK 17 de Adoptium que haya instalado: la version exacta (17.0.x.y)
+rem cambia con cada actualizacion de Java y antes la ruta fija dejaba de andar.
+set JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-17.0.21.9-hotspot
+for /d %%D in ("C:\Program Files\Eclipse Adoptium\jdk-17*") do set "JAVA_HOME=%%D"
 
 if "%ANDROID_HOME%"=="" (
     set ANDROID_HOME=C:\Android\android-sdk

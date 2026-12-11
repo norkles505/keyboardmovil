@@ -110,6 +110,11 @@ class ConexionService : Service() {
         private set
     var listener: ConexionListener? = null
 
+    // Envio de archivos (ver EnvioArchivos): respuestas del agente y cuanto
+    // queda todavia por salir.
+    var alResponderArchivos: ((String) -> Unit)? = null
+    fun colaPendiente(): Long = socket?.queueSize() ?: 0L
+
     // --- Captura de UNICO frame de la pantalla del celular (MediaProjection) ---
     // Se manda al agente de Windows para que lo copie al portapapeles de la
     // PC. Estas referencias se guardan aca (no son locales de la funcion)
@@ -196,6 +201,10 @@ class ConexionService : Service() {
                         msg.optInt("sampleRate", 48000),
                         msg.optInt("channels", 2)
                     )
+                    "files_accept", "files_reject", "files_saved", "files_error" ->
+                        alResponderArchivos?.invoke(msg.optString("type"))
+                    "pc_files", "pc_cancel", "pc_file_start", "pc_file_chunk",
+                    "pc_file_end", "pc_done", "pc_error" -> RecepcionArchivos.recibir(msg)
                     "audio_error" -> listener?.onAudioError()
                     "auth_fail" -> {
                         connected = false

@@ -292,6 +292,11 @@ internal partial class Program
         // celular tenga activado "Audio de la PC en el celular").
         AudioStreamer? audio = null;
 
+        // Archivos que el celular esta mandando a esta PC.
+        ReceptorArchivos? archivos = null;
+        // Archivos que esta PC le manda al celular.
+        EmisorArchivos? emisor = null;
+
         try
         {
             while (socket.State == WebSocketState.Open)
@@ -435,6 +440,16 @@ internal partial class Program
                         CopiarTextoAlPortapapeles(msg.text);
                         break;
 
+                    case "files_offer" or "file_start" or "file_chunk" or "file_end" or "files_done" or "files_cancel":
+                        archivos ??= new ReceptorArchivos(respuesta => SendAsync(socket, respuesta));
+                        archivos.Procesar(msg);
+                        break;
+
+                    case "pc_pick" or "pc_send" or "pc_abort":
+                        emisor ??= new EmisorArchivos(texto => SendAsync(socket, texto));
+                        emisor.Procesar(msg.type!);
+                        break;
+
                     case "stop_audio":
                         audio?.Dispose();
                         audio = null;
@@ -459,6 +474,8 @@ internal partial class Program
         {
             screenCts?.Cancel();
             _suscriptoresGuion.TryRemove(socket, out _);
+            archivos?.Dispose(); // borra lo que haya quedado a medias
+            emisor?.Dispose();
             audio?.Dispose(); // devuelve el sonido a los parlantes de la PC
             _candadosEnvio.TryRemove(socket, out _);
             if (esCelular) CambiarCelulares(-1); Console.WriteLine("[-] Cliente desconectado.");
@@ -749,6 +766,11 @@ internal class Msg
     public string? guion { get; set; }
     // Texto o enlace compartido desde el celular (mensaje "clipboard_text").
     public string? text { get; set; }
+    // Envio de archivos (ver ReceptorArchivos).
+    public int? count { get; set; }
+    public string? name { get; set; }
+    public long? size { get; set; }
+    public string? data { get; set; }
 }
 
 /// <summary>

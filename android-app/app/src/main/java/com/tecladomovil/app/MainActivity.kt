@@ -51,17 +51,17 @@ class MainActivity : AppCompatActivity() {
      * se quiere ajustar el tema.
      */
     private object Colores {
-        const val FONDO = "#121212"
-        const val CAMPO = "#1E1E1E"
-        const val BOTON = "#2A2A2A"
+        const val FONDO = "#121413"
+        const val CAMPO = "#1B1F1D"
+        const val BOTON = "#232826"
         const val TEXTO_PRIMARIO = "#EAEAEA"
         const val TEXTO_HINT = "#8A8A8A"
         const val TEXTO_SECUNDARIO = "#AAAAAA"
-        const val OK = "#66BB6A"
+        const val OK = "#A3C09F"
         const val ERROR = "#EF5350"
-        const val TOUCHPAD_AREA = "#2A2A2A"
-        const val SCROLLBAR = "#333333"
-        const val PRESION_BOTON = "#FF9800"
+        const val TOUCHPAD_AREA = "#1B1F1D"
+        const val SCROLLBAR = "#232826"
+        const val PRESION_BOTON = "#657765"
     }
 
 
@@ -143,6 +143,8 @@ class MainActivity : AppCompatActivity() {
     // (A-Z). F5 y F6 (modificadores, flechas, enter, backspace) quedan
     // siempre fijas, no forman parte de ninguno de los dos juegos.
     private lateinit var gridTecladoPc: GridLayout
+    // Teclado que reemplaza a la grilla de General con "Combinaciones".
+    private lateinit var panelCombinaciones: LinearLayout
     private val celdasModoIconos = mutableListOf<View>()
     private val celdasModoLetras = mutableListOf<View>()
 
@@ -219,6 +221,21 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Sin permiso de camara no se puede tomar la foto", Toast.LENGTH_SHORT).show()
         }
     }
+
+    // --- Boton de enviar archivos a la PC ---
+    private val lanzadorArchivos = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { elegidos ->
+        val servicioListo = servicio
+        if (elegidos.isNotEmpty() && servicioListo != null) {
+            EnvioArchivos.iniciar(this, servicioListo, elegidos)
+        }
+    }
+
+    // Carpeta donde guardar lo que llega de la PC.
+    private val lanzadorCarpeta = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { carpeta -> RecepcionArchivos.carpetaElegida(carpeta) }
 
     private fun tomarFoto() {
         if (ActivityCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA)
@@ -377,6 +394,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onDesconectado(motivo: String) {
             runOnUiThread {
+                RecepcionArchivos.cancelar()
                 mostrarPantallaConexion("Desconectado: $motivo")
             }
         }
@@ -541,7 +559,7 @@ class MainActivity : AppCompatActivity() {
     private fun aplicarEstiloCampo(input: EditText) {
         input.setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
         input.setHintTextColor(Color.parseColor(Colores.TEXTO_HINT))
-        input.setBackgroundColor(Color.parseColor(Colores.CAMPO))
+        input.background = redondo(Colores.CAMPO, 10)
         input.setPadding(dp(12), dp(12), dp(12), dp(12))
     }
 
@@ -553,13 +571,35 @@ class MainActivity : AppCompatActivity() {
      */
     private fun aplicarEstiloBoton(boton: Button) {
         boton.setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
-        boton.setBackgroundColor(Color.parseColor(Colores.BOTON))
+        boton.background = crearFondoConPresion(Colores.BOTON)
+        boton.stateListAnimator = null
     }
+
+    private fun redondo(color: String, radio: Int = 8) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(Color.parseColor(color))
+        cornerRadius = dp(radio).toFloat()
+    }
+
+    // Separacion transparente entre los hijos de una fila o columna.
+    private fun separar(fila: LinearLayout) {
+        fila.dividerDrawable = android.graphics.drawable.GradientDrawable().apply { setSize(dp(8), dp(8)) }
+        fila.showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+    }
+
+    private fun tintar(interruptor: Switch) {
+        val estados = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        interruptor.thumbTintList = android.content.res.ColorStateList(
+            estados, intArrayOf(Color.parseColor(Colores.OK), Color.parseColor("#D8D3CC")))
+        interruptor.trackTintList = android.content.res.ColorStateList(
+            estados, intArrayOf(Color.parseColor(Colores.PRESION_BOTON), Color.parseColor(Colores.CAMPO)))
+    }
+
+    private var tabs: List<Button> = emptyList()
 
     private fun crearFondoConPresion(colorNormal: String): StateListDrawable {
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(Color.parseColor(Colores.PRESION_BOTON)))
-            addState(intArrayOf(), ColorDrawable(Color.parseColor(colorNormal)))
+            addState(intArrayOf(android.R.attr.state_pressed), redondo(Colores.PRESION_BOTON))
+            addState(intArrayOf(), redondo(colorNormal))
         }
     }
 
@@ -573,6 +613,14 @@ class MainActivity : AppCompatActivity() {
             // horizontal ahora que el root ya no lo pone.
             setPadding(dp(16), 0, dp(16), 0)
 
+            separar(this)
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.mipmap.ic_launcher)
+                layoutParams = LinearLayout.LayoutParams(dp(96), dp(96)).apply {
+                    gravity = android.view.Gravity.CENTER_HORIZONTAL
+                    setMargins(0, dp(32), 0, dp(16))
+                }
+            })
             ipInput = EditText(this@MainActivity).apply {
                 hint = "IP del agente (ej: 192.168.1.4)"
                 setText(prefs.getString("ip", ""))
@@ -619,6 +667,9 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { iniciarEscaneoQr() }
             }
             aplicarEstiloBoton(scanButton)
+            scanButton.background = crearFondoConPresion(Colores.OK)
+            scanButton.setTextColor(Color.parseColor(Colores.CAMPO))
+            separar(filaBotones)
             filaBotones.addView(scanButton)
 
             addView(filaBotones)
@@ -799,11 +850,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
         contenidoConPadding.addView(switchAudio)
+        tintar(switchAudio)
 
         // --- Barra de pestanias (Teclado / Touchpad / Teclas PC) ---
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = redondo(Colores.CAMPO, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(10), 0, dp(14)) }
         }
         val tabTeclado = tabButton("Teclado") { mostrarPanel("teclado") }
         val tabTouchpad = tabButton("Touchpad") { mostrarPanel("touchpad") }
@@ -811,6 +867,7 @@ class MainActivity : AppCompatActivity() {
         tabBar.addView(tabTeclado)
         tabBar.addView(tabTouchpad)
         tabBar.addView(tabTecladoPc)
+        tabs = listOf(tabTeclado, tabTouchpad, tabTecladoPc)
         contenidoConPadding.addView(tabBar)
 
         panelTeclado = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -881,6 +938,11 @@ class MainActivity : AppCompatActivity() {
         panelTeclado.visibility = if (cual == "teclado") View.VISIBLE else View.GONE
         panelTouchpad.visibility = if (cual == "touchpad") View.VISIBLE else View.GONE
         panelTecladoPc.visibility = if (cual == "teclas_pc") View.VISIBLE else View.GONE
+        val activa = listOf("teclado", "touchpad", "teclas_pc").indexOf(cual)
+        tabs.forEachIndexed { i, tab ->
+            tab.background = crearFondoConPresion(if (i == activa) Colores.OK else Colores.CAMPO)
+            tab.setTextColor(Color.parseColor(if (i == activa) Colores.CAMPO else Colores.TEXTO_PRIMARIO))
+        }
 
         if (cual == "teclado") {
             escrituraInput.requestFocus()
@@ -1026,7 +1088,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, 0)
                 minWidth = 0
                 minHeight = 0
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                     setMargins(dp(8), 0, 0, 0)
                     gravity = android.view.Gravity.TOP
                 }
@@ -1110,7 +1172,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             // Un poco de aire arriba antes de que arranque el touchpad, para
             // que no quede pegado justo debajo de la barra de pestanias.
-            setPadding(0, dp(36), 0, 0)
+            setPadding(0, dp(4), 0, 0)
         }
 
         // Boton "Middle" (click de la rueda), arriba y centrado sobre la barra
@@ -1153,7 +1215,7 @@ class MainActivity : AppCompatActivity() {
         val demoraLongPress = 280L // ms quieto para activar el modo arrastre
 
         val area = View(this).apply {
-            setBackgroundColor(Color.parseColor(Colores.TOUCHPAD_AREA))
+            background = redondo(Colores.TOUCHPAD_AREA)
             layoutParams = LinearLayout.LayoutParams(0, dp(260), 1f)
         }
         area.setOnTouchListener { v, event ->
@@ -1230,6 +1292,7 @@ class MainActivity : AppCompatActivity() {
             gravity = android.view.Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, 0)
+            separar(this)
         }
         val botonIzq = Button(this).apply {
             text = "Click izquierdo"
@@ -1279,6 +1342,11 @@ class MainActivity : AppCompatActivity() {
         filaBotones.addView(botonDer)
         filaBotones.addView(botonPresion)
         contenedor.addView(filaBotones)
+        // Sin el relleno por defecto del Button: si no, el texto sale cortado.
+        listOf(botonIzq, botonDer, botonPresion).forEach {
+            it.setPadding(dp(2), 0, dp(2), 0)
+            it.layoutParams.height = dp(48)
+        }
 
         return contenedor
     }
@@ -1299,7 +1367,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 18f
             gravity = android.view.Gravity.CENTER
             setTextColor(Color.parseColor(Colores.TEXTO_SECUNDARIO))
-            setBackgroundColor(Color.parseColor(Colores.SCROLLBAR))
+            background = redondo(Colores.SCROLLBAR)
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(260)).apply {
                 // La barra va a la izquierda del touchpad, asi que el margen
                 // de separacion queda a la derecha.
@@ -1367,11 +1435,11 @@ class MainActivity : AppCompatActivity() {
     private fun actualizarBotonPresion() {
         if (presionSostenida) {
             botonPresion.text = "Soltar"
-            botonPresion.setBackgroundColor(Color.parseColor(Colores.OK))
+            botonPresion.background = crearFondoConPresion(Colores.OK)
             botonPresion.setTextColor(Color.parseColor("#0A0A0A"))
         } else {
             botonPresion.text = "Presion"
-            botonPresion.setBackgroundColor(Color.parseColor(Colores.BOTON))
+            botonPresion.background = crearFondoConPresion(Colores.BOTON)
             botonPresion.setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
         }
     }
@@ -1384,11 +1452,11 @@ class MainActivity : AppCompatActivity() {
     private fun actualizarBotonMiddle() {
         if (middleSostenido) {
             botonMiddle.text = "Soltar"
-            botonMiddle.setBackgroundColor(Color.parseColor(Colores.OK))
+            botonMiddle.background = crearFondoConPresion(Colores.OK)
             botonMiddle.setTextColor(Color.parseColor("#0A0A0A"))
         } else {
             botonMiddle.text = "Middle"
-            botonMiddle.setBackgroundColor(Color.parseColor(Colores.BOTON))
+            botonMiddle.background = crearFondoConPresion(Colores.BOTON)
             botonMiddle.setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
         }
     }
@@ -1456,7 +1524,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             enviarTecla(key, true)
             modificadoresPresionados.add(key)
-            view.setBackgroundColor(Color.parseColor(Colores.OK))
+            view.background = crearFondoConPresion(Colores.OK)
         }
     }
 
@@ -1479,20 +1547,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Grilla VACIA de 6x7 con la misma forma que la de Teclas PC (incluye la
-     * celda ancha de 2 columnas en F2,C6-7 y la alta de 2 filas en F5-6,C7),
-     * pero sin iconos, texto ni acciones: la funcion de cada boton se define
-     * despues. Se usa en la sub-pestaña "Blender".
+     * Grilla de 6x10 parecida a la de Teclas PC (sin la celda ancha de 2
+     * columnas en F2,C9-10 y alta de 2 filas en F5-6,C10), con todos los botones
+     * vacios y sin accion. Se usa en la sub-pestaña "Prueba".
      */
     private fun buildGrillaVacia(): GridLayout {
         val filas = 6
-        val columnas = 7
+        val columnas = 10
         val altoCelda = dp(46)
-        // Mismos calculos que buildPanelTecladoPc para que las celdas midan
-        // exactamente lo mismo y la grilla calce con el ancho de la pantalla.
         val margenPorCelda = dp(4)
-        val anchoDisponible = resources.displayMetrics.widthPixels - (columnas * margenPorCelda)
-        val anchoCelda = anchoDisponible / columnas
+        val anchoCelda = (resources.displayMetrics.widthPixels - (columnas * margenPorCelda)) / columnas
 
         val grid = GridLayout(this).apply {
             rowCount = filas
@@ -1500,30 +1564,15 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        fun celda(fila: Int, columna: Int, rowSpan: Int = 1, colSpan: Int = 1, texto: String = "", iconoResId: Int? = null, accion: (() -> Unit)? = null) {
-            val boton: View = if (iconoResId != null) {
-                // Con icono: ImageButton (el icono queda bien centrado, igual
-                // que en la grilla de Titulo1).
-                ImageButton(this).apply {
-                    setImageResource(iconoResId)
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
-                    minimumWidth = 0
-                    minimumHeight = 0
-                    stateListAnimator = null
-                    elevation = 0f
-                }
-            } else Button(this).apply {
-                text = texto
-                isAllCaps = false
+        fun celda(fila: Int, columna: Int, rowSpan: Int = 1, colSpan: Int = 1) {
+            val boton = Button(this).apply {
                 setPadding(0, 0, 0, 0)
                 minWidth = 0
                 minHeight = 0
                 stateListAnimator = null
                 elevation = 0f
             }
-            if (boton is Button) aplicarEstiloBoton(boton)
-            boton.background = crearFondoConPresion(Colores.BOTON)
+            aplicarEstiloBoton(boton)
             boton.layoutParams = GridLayout.LayoutParams(
                 GridLayout.spec(fila, rowSpan, GridLayout.CENTER),
                 GridLayout.spec(columna, colSpan, GridLayout.CENTER)
@@ -1532,10 +1581,54 @@ class MainActivity : AppCompatActivity() {
                 height = altoCelda * rowSpan + (rowSpan - 1) * margenPorCelda
                 setMargins(dp(2), dp(2), dp(2), dp(2))
             }
-            if (accion != null) {
+            // Primera fila: numeros 1 al 9 y 0.
+            if (fila == 0) {
+                val numero = ((columna + 1) % 10).toString()
+                boton.text = numero
+                boton.textSize = 20f
                 boton.setOnClickListener {
                     avisarSiDesconectado()
-                    accion()
+                    enviarTecla(numero, true)
+                    enviarTecla(numero, false)
+                }
+            }
+            // Segunda fila: q w e r t y u i o p.
+            if (fila == 1) {
+                val letra = "qwertyuiop"[columna].toString()
+                boton.text = letra
+                boton.textSize = 20f
+                boton.setOnClickListener {
+                    avisarSiDesconectado()
+                    enviarTecla(letra, true)
+                    enviarTecla(letra, false)
+                }
+            }
+            // Tercera fila: a s d f g h j k l ñ.
+            if (fila == 2) {
+                val letra = "asdfghjklñ"[columna].toString()
+                boton.text = letra
+                boton.textSize = 20f
+                boton.setOnClickListener {
+                    avisarSiDesconectado()
+                    enviarTecla(letra, true)
+                    enviarTecla(letra, false)
+                }
+            }
+            // En la cuarta fila se ocultan los 3 botones sin letra y las 7
+            // letras se corren media celda para quedar centradas.
+            if (fila == 3) {
+                if (columna in 1..7) boton.translationX = (anchoCelda + margenPorCelda) / 2f
+                else boton.visibility = View.INVISIBLE
+            }
+            // Cuarta fila: z x c v b n m, desde la segunda columna.
+            if (fila == 3 && columna in 1..7) {
+                val letra = "zxcvbnm"[columna - 1].toString()
+                boton.text = letra
+                boton.textSize = 20f
+                boton.setOnClickListener {
+                    avisarSiDesconectado()
+                    enviarTecla(letra, true)
+                    enviarTecla(letra, false)
                 }
             }
             grid.addView(boton)
@@ -1544,36 +1637,103 @@ class MainActivity : AppCompatActivity() {
         for (fila in 0 until filas) {
             for (columna in 0 until columnas) {
                 when {
-                    fila == 1 && columna == 5 -> celda(fila, columna, colSpan = 2)
-                    fila == 1 && columna == 6 -> Unit // cubierta por la celda ancha
-                    fila == 4 && columna == 6 -> celda(fila, columna, rowSpan = 2)
-                    fila == 5 && columna == 6 -> Unit // cubierta por la celda alta
-                    fila == 0 && columna == 0 -> celda(fila, columna, texto = "G", accion = {
-                        enviarTecla("g", true)
-                        enviarTecla("g", false)
-                    })
-                    fila == 0 && columna == 1 -> celda(fila, columna, texto = "R", accion = {
-                        enviarTecla("r", true)
-                        enviarTecla("r", false)
-                    })
-                    fila == 0 && columna == 2 -> celda(fila, columna, texto = "S", accion = {
-                        enviarTecla("s", true)
-                        enviarTecla("s", false)
-                    })
-                    // F1,C4: icono de mano. Todavia sin accion asignada.
-                    fila == 0 && columna == 3 -> celda(fila, columna, iconoResId = R.drawable.ic_mano)
-                    fila == 0 && columna == 4 -> celda(fila, columna, texto = "Q", accion = {
-                        enviarTecla("q", true)
-                        enviarTecla("q", false)
-                    })
-                    fila == 0 && columna == 5 -> celda(fila, columna, texto = "E", accion = {
-                        enviarTecla("e", true)
-                        enviarTecla("e", false)
-                    })
+                    // La segunda fila son 10 botones normales, sin celda ancha.
+                    // (la unica celda especial es la alta, abajo a la derecha)
+                    // Las filas 5 y 6 van aparte, en buildTeclasInferiores().
+                    fila >= 4 -> Unit
                     else -> celda(fila, columna)
                 }
             }
         }
+        // Centrada, para que el espacio sobrante quede igual a ambos lados.
+        (grid.layoutParams as LinearLayout.LayoutParams).gravity = android.view.Gravity.CENTER_HORIZONTAL
+        return grid
+    }
+
+    /**
+     * Las dos ultimas filas de la sub-pestaña "Prueba": las mismas teclas y
+     * el mismo ancho (7 columnas) que las filas 5 y 6 de "General".
+     */
+    private fun buildTeclasInferiores(conModificadores: Boolean = false): GridLayout {
+        val columnas = 7
+        val altoCelda = dp(46)
+        val margenPorCelda = dp(4)
+        val anchoCelda = (resources.displayMetrics.widthPixels - (columnas * margenPorCelda)) / columnas
+
+        val grid = GridLayout(this).apply {
+            rowCount = 2
+            columnCount = columnas
+        }
+
+        fun celda(fila: Int, columna: Int, texto: String = "", icono: Int? = null, rowSpan: Int = 1): View {
+            val boton: View = if (icono != null) {
+                ImageButton(this).apply {
+                    setImageResource(icono)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    minimumWidth = 0
+                    minimumHeight = 0
+                }
+            } else {
+                Button(this).apply {
+                    text = texto
+                    isAllCaps = false
+                    setPadding(0, 0, 0, 0)
+                    minWidth = 0
+                    minHeight = 0
+                    setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
+                }
+            }
+            boton.background = crearFondoConPresion(Colores.BOTON)
+            boton.stateListAnimator = null
+            boton.elevation = 0f
+            boton.layoutParams = GridLayout.LayoutParams(
+                GridLayout.spec(fila, rowSpan, GridLayout.CENTER),
+                GridLayout.spec(columna, 1, GridLayout.CENTER)
+            ).apply {
+                width = anchoCelda
+                height = altoCelda * rowSpan + (rowSpan - 1) * margenPorCelda
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+            grid.addView(boton)
+            return boton
+        }
+
+        fun pulsar(tecla: String) {
+            enviarTecla(tecla, true)
+            enviarTecla(tecla, false)
+        }
+
+        fun tecla(boton: View, nombre: String) {
+            // Se registra para poder quitarle el verde al soltar todo.
+            if (conModificadores) botonesModificadores[nombre] = boton
+            boton.setOnClickListener {
+                avisarSiDesconectado()
+                if (conModificadores) manejarToqueModificador(nombre, boton) else pulsar(nombre)
+            }
+        }
+
+        // Fila 5: Shift, Tab, vacio, vacio, flecha arriba, vacio, Enter.
+        tecla(celda(0, 0, texto = "Shift"), "shift")
+        tecla(celda(0, 1, texto = "Tab"), "tab")
+        celda(0, 2)
+        celda(0, 3)
+        configurarTecleoConRepeticion(celda(0, 4, icono = R.drawable.ic_arriba)) { pulsar("arrowup") }
+        celda(0, 5)
+        celda(0, 6, icono = R.drawable.ic_enter, rowSpan = 2).setOnClickListener {
+            avisarSiDesconectado()
+            pulsar("enter")
+            limpiarPanelEscritura()
+        }
+
+        // Fila 6: Ctrl, Win, Alt y las flechas.
+        tecla(celda(1, 0, texto = "Ctrl"), "ctrl")
+        tecla(celda(1, 1, icono = R.drawable.ic_win), "win")
+        tecla(celda(1, 2, texto = "Alt"), "alt")
+        configurarTecleoConRepeticion(celda(1, 3, icono = R.drawable.ic_izquierda)) { pulsar("arrowleft") }
+        configurarTecleoConRepeticion(celda(1, 4, icono = R.drawable.ic_abajo)) { pulsar("arrowdown") }
+        configurarTecleoConRepeticion(celda(1, 5, icono = R.drawable.ic_derecha)) { pulsar("arrowright") }
+
         return grid
     }
 
@@ -1593,6 +1753,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), 0, 0, dp(12))
             setOnCheckedChangeListener { _, activado ->
                 combinacionesActivas = activado
+                gridTecladoPc.visibility = if (activado) View.GONE else View.VISIBLE
+                panelCombinaciones.visibility = if (activado) View.VISIBLE else View.GONE
                 // Si se desactiva el switch con algun modificador todavia
                 // sostenido, se lo suelta (manda el "up" al agente) para que
                 // no quede una tecla "pegada" en la PC.
@@ -1613,7 +1775,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(16), 0, dp(16), dp(8))
         }
-        listOf("Titulo1", "Blender", "Titulo3").forEachIndexed { indice, titulo ->
+        listOf("General", "Prueba", "Titulo3").forEachIndexed { indice, titulo ->
             val boton = tabButton(titulo) { seleccionarSubpestana(indice) }.apply {
                 // Pestañas chicas (no ocupan todo el ancho ni mucha altura)
                 // para que quepan en el espacio vacio de arriba y la grilla
@@ -1629,10 +1791,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             botonesSubpestana.add(boton)
+            if (indice == 2) boton.visibility = View.GONE
             barraSubpestanas.addView(boton)
         }
         contenedor.addView(barraSubpestanas)
         contenedor.addView(switchCombinaciones)
+        tintar(switchCombinaciones)
 
         // Grilla de 6 filas x 7 columnas (segun el boceto). Se usa GridLayout
         // (no filas sueltas de LinearLayout) porque la celda de abajo a la
@@ -1950,12 +2114,12 @@ class MainActivity : AppCompatActivity() {
                     // Muestra el boton flotante (ver solicitarCapturaPantallaMovil):
                     // la captura real recien se dispara cuando el usuario
                     // toque ESE boton, no al tocar esta tecla.
-                    fila == 2 && columna == 6 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_captura_pantalla_movil, añadirAlGrid = false, accion = {
+                    fila == 3 && columna == 0 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_captura_pantalla_movil, añadirAlGrid = false, accion = {
                         solicitarCapturaPantallaMovil()
                     }))
 
                     // F4,C1: eliminar (Delete).
-                    fila == 3 && columna == 0 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_eliminar, añadirAlGrid = false, repetir = true, accion = {
+                    fila == 2 && columna == 6 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_eliminar, añadirAlGrid = false, repetir = true, accion = {
                         enviarTecla("delete", true)
                         enviarTecla("delete", false)
                     }))
@@ -1985,6 +2149,23 @@ class MainActivity : AppCompatActivity() {
                     // que ahora se llama tambien al abrir la app), lo que
                     // tira IllegalStateException ("child already has a
                     // parent") y crashea la app apenas se abre.
+                    // F4,C4: elegir archivos y mandarlos a la PC. Si ya se
+                    // esta enviando, tocarla de nuevo cancela.
+                    fila == 3 && columna == 3 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_enviar_archivo, añadirAlGrid = false, accion = {
+                        if (EnvioArchivos.ocupado) EnvioArchivos.cancelar(this)
+                        else if (servicio?.connected == true) lanzadorArchivos.launch(arrayOf("*/*"))
+                    }))
+
+                    // F4,C5: traer archivos de la PC. Tocarla de nuevo
+                    // mientras esta en curso cancela.
+                    fila == 3 && columna == 4 -> celdasModoIconos.add(agregarCelda(fila, columna, iconoResId = R.drawable.ic_recibir_archivo, añadirAlGrid = false, accion = {
+                        val conexion = servicio
+                        if (RecepcionArchivos.ocupado) RecepcionArchivos.cancelar()
+                        else if (conexion?.connected == true) {
+                            RecepcionArchivos.pedir(this, conexion) { lanzadorCarpeta.launch(null) }
+                        }
+                    }))
+
                     else -> {
                         if (fila in 0..3) {
                             celdasModoIconos.add(agregarCelda(fila, columna, añadirAlGrid = false))
@@ -2036,6 +2217,15 @@ class MainActivity : AppCompatActivity() {
 
         contenedor.addView(grid)
 
+        // Mismo teclado que "Prueba", con los modificadores sostenibles.
+        panelCombinaciones = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(buildGrillaVacia())
+            addView(buildTeclasInferiores(conModificadores = true))
+        }
+        contenedor.addView(panelCombinaciones)
+
         // Paneles de las sub-pestañas 2 y 3: vacios por ahora.
         val panelesVacios = listOf(2, 3).map { numero ->
             LinearLayout(this).apply {
@@ -2043,11 +2233,12 @@ class MainActivity : AppCompatActivity() {
                 visibility = View.GONE
                 setPadding(dp(16), dp(16), dp(16), 0)
                 if (numero == 2) {
-                    // Blender: grilla vacia a todo el ancho, sin padding.
+                    // Prueba: botones vacios a todo el ancho, sin padding.
                     setPadding(0, 0, 0, 0)
                     addView(buildGrillaVacia())
+                    addView(buildTeclasInferiores())
                 } else addView(TextView(this@MainActivity).apply {
-                    text = "${if (numero == 2) "Blender" else "Titulo3"}: vacio por ahora"
+                    text = "Titulo3: vacio por ahora"
                     setTextColor(Color.parseColor(Colores.TEXTO_SECUNDARIO))
                 })
             }
@@ -2056,12 +2247,14 @@ class MainActivity : AppCompatActivity() {
 
         seleccionarSubpestana = { indice ->
             switchCombinaciones.visibility = if (indice == 0) View.VISIBLE else View.INVISIBLE
-            grid.visibility = if (indice == 0) View.VISIBLE else View.GONE
+            grid.visibility = if (indice == 0 && !combinacionesActivas) View.VISIBLE else View.GONE
+            panelCombinaciones.visibility = if (indice == 0 && combinacionesActivas) View.VISIBLE else View.GONE
             panelesVacios.forEachIndexed { i, panel ->
                 panel.visibility = if (indice == i + 1) View.VISIBLE else View.GONE
             }
             botonesSubpestana.forEachIndexed { i, boton ->
-                boton.setBackgroundColor(Color.parseColor(if (i == indice) "#3F3F3F" else Colores.BOTON))
+                boton.background = crearFondoConPresion(if (i == indice) Colores.OK else Colores.BOTON)
+                boton.setTextColor(Color.parseColor(if (i == indice) Colores.CAMPO else Colores.TEXTO_PRIMARIO))
             }
         }
         seleccionarSubpestana(0)

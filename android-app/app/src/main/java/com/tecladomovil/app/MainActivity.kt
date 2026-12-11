@@ -594,6 +594,15 @@ class MainActivity : AppCompatActivity() {
             estados, intArrayOf(Color.parseColor(Colores.PRESION_BOTON), Color.parseColor(Colores.CAMPO)))
     }
 
+    // Tecla de audifonos de Teclas PC: verde mientras el audio esta activo.
+    private var teclaAudio: View? = null
+
+    private fun pintarTeclaAudio(activo: Boolean) {
+        teclaAudio?.background = crearFondoConPresion(if (activo) Colores.OK else Colores.BOTON)
+        (teclaAudio as? ImageButton)?.setColorFilter(
+            Color.parseColor(if (activo) Colores.CAMPO else Colores.TEXTO_PRIMARIO))
+    }
+
     private var tabs: List<Button> = emptyList()
 
     private fun crearFondoConPresion(colorNormal: String): StateListDrawable {
@@ -673,6 +682,19 @@ class MainActivity : AppCompatActivity() {
             filaBotones.addView(scanButton)
 
             addView(filaBotones)
+
+            // Si esta activado, al conectar arranca solo el audio de la PC.
+            val opcionAudio = Switch(this@MainActivity).apply {
+                text = "Activar audio de la PC al conectar"
+                setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
+                setPadding(0, dp(8), 0, 0)
+                isChecked = prefs.getBoolean("audio_al_conectar", false)
+                setOnCheckedChangeListener { _, activado ->
+                    prefs.edit().putBoolean("audio_al_conectar", activado).apply()
+                }
+            }
+            tintar(opcionAudio)
+            addView(opcionAudio)
 
             statusText = TextView(this@MainActivity).apply {
                 text = "Sin conectar"
@@ -761,6 +783,7 @@ class MainActivity : AppCompatActivity() {
         // La vista de la pantalla de la PC arranca sola apenas te conectas,
         // queda ahi arriba siempre (no depende de en que pestania estes).
         enviarJson(JSONObject().apply { put("type", "start_screen") })
+        if (prefs.getBoolean("audio_al_conectar", false)) switchAudio.isChecked = true
         // Al entrar ya estamos en la pestania "teclado" por defecto: mostramos el teclado.
         mostrarPanel("teclado")
     }
@@ -839,6 +862,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor(Colores.TEXTO_PRIMARIO))
             setPadding(0, dp(8), 0, 0)
             setOnCheckedChangeListener { _, activado ->
+                pintarTeclaAudio(activado)
                 if (ignorarCambioSwitchAudio) return@setOnCheckedChangeListener
                 avisarSiDesconectado()
                 if (activado) {
@@ -849,7 +873,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        contenidoConPadding.addView(switchAudio)
+        // El interruptor ya no se muestra: lo maneja la tecla de audifonos de Teclas PC.
         tintar(switchAudio)
 
         // --- Barra de pestanias (Teclado / Touchpad / Teclas PC) ---
@@ -2165,6 +2189,15 @@ class MainActivity : AppCompatActivity() {
                             RecepcionArchivos.pedir(this, conexion) { lanzadorCarpeta.launch(null) }
                         }
                     }))
+
+                    // F4,C6: encender/apagar el audio de la PC en el celular.
+                    fila == 3 && columna == 5 -> {
+                        val tecla = agregarCelda(fila, columna, iconoResId = R.drawable.ic_audio_celular, añadirAlGrid = false)
+                        tecla.setOnClickListener { switchAudio.isChecked = !switchAudio.isChecked }
+                        teclaAudio = tecla
+                        pintarTeclaAudio(switchAudio.isChecked)
+                        celdasModoIconos.add(tecla)
+                    }
 
                     else -> {
                         if (fila in 0..3) {
